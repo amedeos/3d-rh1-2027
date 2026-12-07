@@ -12,6 +12,18 @@ without a backing plate the clip gauge (once): they are plates in one colour. A 
 carries all its colour changes as PrusaSlicer metadata, so they are already set when you
 open the file.
 
+A plate with more than one copy has the number in its name, for example
+    moka_pour_team_clip_6x_white-red-green.3mf
+    moka_counter_4x_white.3mf
+so the file says how many copies it holds, and two plates of one charm with other numbers
+of copies cannot replace each other in one folder (the name has the copies and the bands,
+not the --set values). A single copy keeps the plain name; the gauges come once and have no
+number. An export of a charm still replaces its plates whatever their number of copies, as
+it did before the names had one: the plates of the charm and of its counter plate with
+another number of copies are removed from out/3mf, with their projects and their entries
+in plan.json, so an outdated batch cannot stay there and pass slice. To keep a 4x and a 6x
+plate, export them into different folders.
+
 plan.json is written from the design: slicer.py checks the real G-code and the projects
 against it, not against the 3MF it is checking. "bridges" lists the print_z of the first
 layer over every ceiling (pocket roofs, the clip channel): the slice must print it as a
@@ -22,6 +34,7 @@ Exits with status 1 if any part fails a check, so scripts and CI can rely on it.
 
 import json
 import math
+import re
 import tempfile
 import zipfile
 from pathlib import Path
@@ -38,6 +51,7 @@ from .wear import bridges, colour_changes, layout, make_charm
 BED = P.BED
 STL_TOLERANCE = (0.01, 0.1)  # linear (mm), angular (rad)
 PLAN = "plan.json"
+PROJECTS = "projects"  # out/3mf/projects: the PrusaSlicer projects that slicer.py writes
 GAP = 6.0  # mm between the copies on a plate
 
 # a print job before it is laid out: (part, start filament, colour changes, bridges)
@@ -46,17 +60,28 @@ Job = tuple[Part, str, list[tuple[float, str]], list[float]]
 Plate = tuple[list[tuple[str, Part, str]], list[tuple[float, str]], list[float]]
 
 
-def charm_plate_name(c: Charm) -> str:
-    return f"{c.name}_{'-'.join(c.bands)}"
+def copies_tag(copies: int) -> str:
+    """The number of copies in a plate's name: none for one copy, which keeps its name."""
+    return f"_{copies}x" if copies > 1 else ""
 
 
-def single_plate_name(name: str, colour: str) -> str:
-    """The plate of a part in one colour: a counter plate or a gauge."""
-    return f"{name}_{colour}"
+def plate_name(part: str, tail: str, copies: int = 1) -> str:
+    """The name of a plate of `copies` of a part; `tail` is its colours (bands or colour)."""
+    return f"{part}{copies_tag(copies)}_{tail}"
 
 
-def counter_plate_name(c: Charm) -> str:
-    return single_plate_name(c.counter_name, c.plate_colour)
+def charm_plate_name(c: Charm, copies: int = 1) -> str:
+    return plate_name(c.name, "-".join(c.bands), copies)
+
+
+def single_plate_name(name: str, colour: str, copies: int = 1) -> str:
+    """The plate of a part in one colour: a counter plate (with `copies`) or a gauge (a
+    gauge comes once, so it never has a number)."""
+    return plate_name(name, colour, copies)
+
+
+def counter_plate_name(c: Charm, copies: int = 1) -> str:
+    return single_plate_name(c.counter_name, c.plate_colour, copies)
 
 
 def gauge_plate_name(colour: str) -> str:
@@ -73,17 +98,19 @@ def bodies(name: str) -> int:
     return GAUGES[name][1] if name in GAUGES else 1
 
 
-def jobs(charms: list[Charm]) -> dict[str, tuple[str, Job]]:
+def jobs(charms: list[Charm], copies: int = 1) -> dict[str, tuple[str, Job]]:
     """part name -> (plate name, job): every charm, the counter plate of every magnet charm,
     the pocket gauge once if any charm has magnets, the clip gauge once if any has a clip
-    without a backing plate (magnets.extras)."""
+    without a backing plate (magnets.extras). Every plate name carries `copies`, except a
+    gauge's: a gauge comes once."""
     out = {}
     for c in charms:
-        out[c.name] = (charm_plate_name(c), (make_charm(c), c.bands[0], colour_changes(c),
-                                             bridges(c)))
+        out[c.name] = (charm_plate_name(c, copies),
+                       (make_charm(c), c.bands[0], colour_changes(c), bridges(c)))
     for name, colour, build in extras(charms):  # the counter plates and the gauges
         ceilings = list(GAUGES[name][0]) if name in GAUGES else []
-        out[name] = (single_plate_name(name, colour), (build(), colour, [], ceilings))
+        out[name] = (single_plate_name(name, colour, 1 if name in GAUGES else copies),
+                     (build(), colour, [], ceilings))
     return out
 
 
@@ -120,7 +147,7 @@ def plates(charms: list[Charm], copies: int = 1) -> dict[str, Plate]:
     """plate name -> plate. The charms and counter plates come `copies` times, the gauges
     once. A plate that does not fit stops everything before any file is written."""
     out = {}
-    for name, (plate, (part, colour, changes, ceilings)) in jobs(charms).items():
+    for name, (plate, (part, colour, changes, ceilings)) in jobs(charms, copies).items():
         n = 1 if name in GAUGES else copies
         placed = grid(name, part, n)
         objects = [(name if n == 1 else f"{name} {k + 1}", p, colour)
@@ -252,16 +279,38 @@ def _read_plan(path: Path) -> dict:
     return plan
 
 
+def earlier_plates(folder: Path, plan: dict, charms: list[Charm], copies: int) -> list[str]:
+    """The plates of these charms and of their counter plates with another number of copies
+    than `copies`: what earlier exports left in `folder` (a 3MF file or a project) or in
+    its plan.json. Never a gauge: a gauge comes once."""
+    families = [(c.name, "-".join(c.bands)) for c in charms]
+    families += [(name, colour) for name, colour, _ in extras(charms) if name not in GAUGES]
+    known = set(plan) | {path.stem for path in [*folder.glob("*.3mf"),
+                                                  *(folder / PROJECTS).glob("*.3mf")]}
+    found = set()
+    for part, tail in families:
+        shape = re.compile(rf"{re.escape(part)}(?:_(\d+)x)?_{re.escape(tail)}")
+        for name in known:
+            m = shape.fullmatch(name)
+            if m and (k := int(m.group(1) or 1)) != copies and plate_name(part, tail, k) == name:
+                found.add(name)  # the round trip leaves out names like "_1x" or "_06x"
+    return sorted(found)
+
+
 def export_all(out: Path, charms: list[Charm], copies: int = 1) -> dict[str, list[str]]:
     """STLs into out/stl, plates and plan.json into out/3mf; return the problems of every
-    part. Every plate is laid out (and checked against the bed) before any file is written."""
+    part. Every plate is laid out (and checked against the bed) before any file is written.
+    The plates of these charms with another number of copies are removed (earlier_plates):
+    the export replaces them, with their projects and plan.json entries, once the new
+    plates are written (a failed write leaves the earlier batch as it was)."""
+    stl_dir, mf_dir = out / "stl", out / "3mf"
     all_plates = plates(charms, copies)
     new_plan = plate_plan(all_plates)
     parts = {name: job[0] for name, (_, job) in jobs(charms).items()}  # cached: no rebuild
-    stl_dir, mf_dir = out / "stl", out / "3mf"
     plan = _read_plan(mf_dir / PLAN)  # keep the plates of charms exported earlier
     stl_dir.mkdir(parents=True, exist_ok=True)
     mf_dir.mkdir(parents=True, exist_ok=True)
+    earlier = earlier_plates(mf_dir, plan, charms, copies)
     report = {}
     for name, part in parts.items():
         problems = check(part, bodies(name)) + write_stl(part, stl_dir / f"{name}.stl")
@@ -273,6 +322,11 @@ def export_all(out: Path, charms: list[Charm], copies: int = 1) -> dict[str, lis
         note = ", ".join(f"Z {z:.2f} -> {c}" for z, c in changes)
         print(f"{name + '.3mf':48s} {len(objects):2d} x  "
               f"{f'M600 at {note}' if note else 'no colour change'}")
+    for name in earlier:
+        for path in (mf_dir / f"{name}.3mf", mf_dir / PROJECTS / f"{name}.3mf"):
+            path.unlink(missing_ok=True)
+        plan.pop(name, None)
+        print(f"{name + '.3mf':48s} removed: replaced by this export ({copies} x)")
     plan.update(new_plan)
     (mf_dir / PLAN).write_text(json.dumps(plan, indent=1, sort_keys=True) + "\n",
                                encoding="utf-8")

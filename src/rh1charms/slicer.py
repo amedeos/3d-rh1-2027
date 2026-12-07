@@ -8,16 +8,19 @@ For every plate in out/3mf it:
    written by export.py), that the 3MF gives each one the design's colour, that nothing
    needs support (a second slice with automatic supports on must create no support at
    all), and that every ceiling the design lists (the pocket roofs, the clip channel)
-   prints as a bridge at its height: the support probe leaves bridges out, so without this
-   check it could never fail on them;
+   prints as a bridge at its height, in every object of the plate (the copies, which the
+   G-code labels with M486): the support probe leaves bridges out, so without this check
+   it could never fail on them;
 2. writes a PrusaSlicer project to 3mf/projects/: the same plate plus the full
    print configuration, so the MK4 settings and the colour change load with one click.
    The project's filament colour is the plate's start filament (plan.json, passed with
    --filament-colour): PrusaSlicer ignores the object colours of a 3MF and shows the
    layers before the first M600 in the colour of the filament profile (#FF8000, orange,
    for Prusament PETG). So the GUI marks the filament preset as modified. A slice of the
-   project checks that the CLI reads the colour back; what the GUI shows cannot be
-   checked without a display.
+   project alone (its own config, no profile options) checks that the CLI reads the
+   printer and the colour back, and runs the M600, colour and bridge checks of step 1
+   again: the project is the file that gets printed. What the GUI shows cannot be checked
+   without a display.
 
 PrusaSlicer writes its complete configuration at the end of every G-code file, in the
 same "; key = value" format that it stores inside project 3MF files. We take it from
@@ -39,7 +42,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from .export import PLAN
+from .export import PLAN, PROJECTS
 from .filaments import FILAMENTS, MATERIAL
 from .params import OUT
 
@@ -54,6 +57,8 @@ def profiles() -> dict[str, str]:
 
 CONFIG_ENTRY = "Metadata/Slic3r_PE.config"
 M600_ENTRY = "Metadata/Prusa_Slicer_custom_gcode_per_print_z.xml"
+MODEL_ENTRY = "3D/3dmodel.model"
+Change = tuple[float, str]  # (print_z, '#RRGGBB'): an M600 and the colour that follows it
 
 
 def prusaslicer_command() -> list[str]:
@@ -98,7 +103,7 @@ def summary(gcode: Path) -> dict:
     m600_z = [float(z) for z in re.findall(r"^;Z:([\d.]+)\n(?:(?!;Z:).*\n)*?M600", text, re.MULTILINE)]
     return {
         "m600_z": m600_z,
-        "bridge_z": bridge_layers(text),
+        "bridge_z_by_object": bridge_layers_by_object(text),
         "time": value("estimated printing time (normal mode)"),
         "filament_g": value("filament used [g]"),
         "m600": len(re.findall(r"^M600", text, re.MULTILINE)),
@@ -108,15 +113,130 @@ def summary(gcode: Path) -> dict:
     }
 
 
-def bridge_layers(text: str) -> list[float]:
-    """print_z of every layer that prints bridge infill, in order."""
-    found, z = [], None
+# an extruding move: G1/G2/G3 that moves in X or Y with a positive E (relative extrusion,
+# M83). A move with E alone is the unretraction after a travel, not a printed line.
+EXTRUDES = re.compile(r"^G[123] (?=.*\b[XY]-?[\d.])(?=.*\bE(\d*\.?\d+))")
+# M486 S<id> (an object's moves start; S-1: they end), maybe with A<name> on the same line
+LABEL = re.compile(r'S(-?\d+)(?:\s+A"?(.*?)"?)?\s*')
+
+
+def bridge_layers_by_object(text: str) -> dict[str, list[float]]:
+    """print_z of every layer that prints bridge infill, in order, for each object of the
+    plate: object name -> heights. PrusaSlicer labels the objects for the firmware
+    (gcode_label_objects = firmware in the MK4 profiles): `M486 S<id>` starts an object's
+    moves, `M486 S-1` ends them, and the header names each id once (`M486 A<name>`, or
+    `A<name>` after the id on the same line); an id is not a copy number. A layer counts
+    for an object when the object extrudes while the role is bridge infill (the role
+    carries over an object change without a new ;TYPE line). Every labelled object is a
+    key, also one without any bridge, so a copy that misses its bridge cannot drop out
+    of the check. A G-code that labels no object gives one key, "plate", with the bridge
+    layers of the whole plate (the same rule)."""
+    names: dict[int, str] = {}
+    found: dict[int | None, list[float]] = {None: []}
+    obj = z = role = None
     for line in text.splitlines():
         if line.startswith(";Z:"):
             z = round(float(line[3:]), 2)
-        elif line.startswith(";TYPE:Bridge infill") and z is not None and z not in found:
-            found.append(z)
-    return found
+        elif line.startswith(";TYPE:"):
+            role = line[6:].strip()
+        elif line.startswith("M486 "):
+            rest = line.split(";", 1)[0][5:].strip()
+            m = LABEL.fullmatch(rest)
+            name = None
+            if m:
+                n = int(m.group(1))
+                obj = n if n >= 0 else None
+                if obj is not None:
+                    found.setdefault(obj, [])
+                name = m.group(2)
+            elif rest.startswith("A"):
+                name = rest[1:].strip().strip('"')
+            if name and obj is not None:  # other M486 forms (T, P, U) are not labels
+                names[obj] = name
+        elif role == "Bridge infill" and z is not None:
+            m = EXTRUDES.match(line)
+            if m and float(m.group(1)) > 0 and z not in found[obj]:
+                found[obj].append(z)
+    outside = found.pop(None)
+    if not found:
+        return {"plate": outside}
+    out: dict[str, list[float]] = {}
+    for n, heights in found.items():
+        name = names.get(n, f"object {n}")
+        out[name if name not in out else f"{name} (M486 S{n})"] = heights
+    return out
+
+
+def _natural(name: str) -> list:
+    """Sort key: "copy 2" before "copy 10"."""
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)]
+
+
+def plate_objects(plate: Path) -> int:
+    """How many objects a 3MF plate prints: the items of its build (one per copy; a part
+    only referenced by another, like a mesh under its components, is not an item, and
+    PrusaSlicer neither slices nor labels an item with printable="0")."""
+    with zipfile.ZipFile(plate) as z:
+        if MODEL_ENTRY not in z.namelist():
+            return 0
+        model = z.read(MODEL_ENTRY).decode("utf-8", errors="replace")
+    build = re.search(r"<build\b[^>]*>(.*?)</build>", model, re.DOTALL)
+    items = re.findall(r"<item\b[^>]*>", build.group(1)) if build else []
+    return sum(not re.search(r'\bprintable="0"', item) for item in items)
+
+
+UNCHECKED = "the bridges cannot be checked in every copy"
+
+
+def label_issues(info: dict, objects: int) -> list[str]:
+    """On a plate with more than one object, the G-code must label every one of them, or
+    the bridges cannot be checked in every copy."""
+    if objects < 2:
+        return []
+    by_object = info["bridge_z_by_object"]
+    if list(by_object) == ["plate"]:
+        return [f"the G-code labels none of the {objects} objects (M486): {UNCHECKED}"]
+    if len(by_object) != objects:
+        return [f"the G-code labels {len(by_object)} of the {objects} objects (M486): "
+                + UNCHECKED]
+    return []
+
+
+def bridge_issues(info: dict, ceilings: list[float]) -> list[str]:
+    """The heights the design lists as bridges that some object does not print as bridge
+    infill. If every object misses the same ones (or the G-code labels no object), one
+    problem for the plate; else one per set of heights, naming the objects."""
+    by_object = info["bridge_z_by_object"]
+    missing = {name: [z for z in ceilings if z not in heights]
+               for name, heights in by_object.items()}
+    missing = {name: zs for name, zs in missing.items() if zs}
+    if not missing:
+        return []
+    if len(missing) == len(by_object) and len({tuple(zs) for zs in missing.values()}) == 1:
+        zs = next(iter(missing.values()))
+        found = sorted({z for heights in by_object.values() for z in heights})
+        return [f"no bridge infill at Z {zs} (bridges at {found or 'none'})"]
+    groups: dict[tuple[float, ...], list[str]] = {}
+    for name, zs in missing.items():
+        groups.setdefault(tuple(zs), []).append(name)
+    return [f"no bridge infill at Z {list(zs)} in {', '.join(sorted(names, key=_natural))}"
+            for zs, names in groups.items()]
+
+
+def design_issues(info: dict, changes: list[Change] | None, ceilings: list[float] | None,
+                  objects: int) -> list[str]:
+    """What a slice (its summary) gets wrong against the design: the M600s (count and
+    heights) and the bridges in every object of the plate (`objects`, plate_objects).
+    None: plan.json cannot tell, and its problem says why."""
+    issues = []
+    if changes is not None:
+        expected = [z for z, _ in changes]
+        if info["m600"] != len(expected) or info["m600_z"] != expected:
+            issues.append(f"expected M600 at {expected}, found {info['m600']} "
+                          f"at {info['m600_z']}")
+    if ceilings:
+        issues += label_issues(info, objects) + bridge_issues(info, ceilings)
+    return issues
 
 
 def config_from_gcode(gcode: Path) -> str:
@@ -133,9 +253,6 @@ def config_from_gcode(gcode: Path) -> str:
     body = ["; binary_gcode = 1" if line.startswith("; binary_gcode =") else line
             for line in body]
     return "\n".join([header, *body]) + "\n"
-
-
-Change = tuple[float, str]  # (print_z, '#RRGGBB'): an M600 and the colour that follows it
 
 
 def stored_colour_changes(plate: Path) -> list[Change]:
@@ -173,6 +290,16 @@ def _changes_text(changes: list[Change]) -> str:
     return ", ".join(f"Z {z:.2f} -> {c}" for z, c in changes) or "none"
 
 
+def stored_issues(plate: Path, changes: list[Change] | None) -> list[str]:
+    """The colour changes a 3MF stores, against the design's (None: plan.json cannot tell)."""
+    if changes is None:
+        return []
+    stored = stored_colour_changes(plate)
+    if stored == changes:
+        return []
+    return [f"3MF stores {_changes_text(stored)}, the design says {_changes_text(changes)}"]
+
+
 def make_project(plate: Path, config: str, out: Path) -> None:
     """The plate with `config` as its print config. A plate saved from the PrusaSlicer GUI
     already has a config: it is replaced, not added as a second entry with the same name."""
@@ -205,20 +332,11 @@ def main(folder: Path = OUT / "3mf") -> int:
             support = summary(probe)["support_lines"]
             if support:
                 issues.append(f"needs support ({support} extrusions)")
-            if changes is not None:  # None: plan.json cannot tell, the problem says why
-                stored = stored_colour_changes(plate)
-                if stored != changes:
-                    issues.append(f"3MF stores {_changes_text(stored)}, "
-                                  f"the design says {_changes_text(changes)}")
-                expected = [z for z, _ in changes]
-                if info["m600"] != len(expected) or info["m600_z"] != expected:
-                    issues.append(f"expected M600 at {expected}, found {info['m600']} "
-                                  f"at {info['m600_z']}")
-            missing = [z for z in ceilings or [] if z not in info["bridge_z"]]
-            if missing:
-                issues.append(f"no bridge infill at Z {missing} (bridges at "
-                              f"{info['bridge_z'] or 'none'})")
-            project = folder / "projects" / plate.name
+            objects = plate_objects(plate)
+            own = stored_issues(plate, changes) + design_issues(info, changes, ceilings,
+                                                                objects)
+            issues += own
+            project = folder / PROJECTS / plate.name
             make_project(plate, config_from_gcode(gcode), project)
             # the project alone (no profile options) must give the same printer and the
             # design's start colour
@@ -229,11 +347,15 @@ def main(folder: Path = OUT / "3mf") -> int:
                 issues.append("project does not carry the printer settings")
             if start and loaded["colour"].upper() != start:
                 issues.append(f"project starts in {loaded['colour']}, the design in {start}")
+            # the project is the file that gets printed: the same checks on its own slice,
+            # each problem the plate does not already have
+            issues += [f"project: {i}" for i in stored_issues(project, changes)
+                       + design_issues(loaded, changes, ceilings, objects) if i not in own]
             problems += bool(issues)
             print(f"{plate.stem:44s} {info['time']:>12s} {info['filament_g']:>7s} g  "
                   f"M600 at Z {info['m600_z'] or '-'}  bridges at Z {ceilings or '-'}  "
                   f"{'OK' if not issues else '; '.join(issues)}")
-    print(f"\nProjects written to {folder / 'projects'} ({PRINTER}, {PRINT}, {MATERIAL})")
+    print(f"\nProjects written to {folder / PROJECTS} ({PRINTER}, {PRINT}, {MATERIAL})")
     return 1 if problems else 0
 
 

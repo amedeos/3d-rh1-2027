@@ -59,17 +59,151 @@ def test_copies_of_one_variant_share_a_plate():
     one of each gauge. Every variant has its own plate (different band heights)."""
     six = PLATES[6]
     for c in CHARMS:
-        objects, changes, _ = six[charm_plate_name(c)]
+        objects, changes, _ = six[charm_plate_name(c, 6)]
         assert [name for name, _, _ in objects] == [f"{c.name} {k}" for k in range(1, 7)]
         assert changes == wear.colour_changes(c)
     for c in MAGNETS:
-        objects, changes, _ = six[counter_plate_name(c)]
+        objects, changes, _ = six[counter_plate_name(c, 6)]
         assert len(objects) == 6 and changes == []
     objects, changes, _ = six[gauge_plate_name("white")]
     assert [name for name, _, _ in objects] == [GAUGE] and changes == []
     objects, changes, _ = six[single_plate_name(CLIP_GAUGE, "white")]
     assert [name for name, _, _ in objects] == [CLIP_GAUGE] and changes == []
     assert len(six) == len(CHARMS) + len(MAGNETS) + 2
+
+
+def test_plate_names_carry_the_copies():
+    """A 4x and a 6x plate of one charm have their own names; a single copy keeps the plain
+    name, and the gauges, which come once, never have a number."""
+    c = VARIANTS["moka_magnet"]
+    one, four, six = (set(plates([c], copies=n)) for n in (1, 4, 6))
+    assert one == {"moka_magnet_white-red-green-black", "moka_counter_white",
+                   "pocket_gauge_white"}
+    assert four == {"moka_magnet_4x_white-red-green-black", "moka_counter_4x_white",
+                    "pocket_gauge_white"}
+    assert six == {"moka_magnet_6x_white-red-green-black", "moka_counter_6x_white",
+                   "pocket_gauge_white"}
+    assert charm_plate_name(c) == charm_plate_name(c, 1) == "moka_magnet_white-red-green-black"
+    clip = VARIANTS["tag_one_line_clip"]
+    assert set(plates([clip], copies=2)) == {"tag_one_line_clip_2x_white-red-green",
+                                             single_plate_name(CLIP_GAUGE, "white")}
+
+
+def _plate(folder, name, plan_entry=True):
+    """A stand-in for a plate an earlier export left in folder/3mf, with its project."""
+    mf = folder / "3mf"
+    (mf / "projects").mkdir(parents=True, exist_ok=True)
+    (mf / f"{name}.3mf").write_bytes(b"earlier")
+    (mf / "projects" / f"{name}.3mf").write_bytes(b"earlier project")
+    if plan_entry:
+        path = mf / PLAN
+        plan = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        plan[name] = {"start": "white", "changes": [], "bridges": []}
+        path.write_text(json.dumps(plan), encoding="utf-8")
+
+
+def test_export_replaces_the_plates_with_other_copies(tmp_path, capsys):
+    """As before the names had the number, an export of a charm replaces its plate: a 6x
+    export removes the 4x plate, its project and its plan entry, so an outdated batch
+    cannot stay and pass slice."""
+    c = VARIANTS["tag_one_line_eyelet"]
+    assert not any(export_all(tmp_path, [c], copies=4).values())
+    old = "tag_one_line_eyelet_4x_white-red-green"
+    (tmp_path / "3mf" / "projects").mkdir()
+    (tmp_path / "3mf" / "projects" / f"{old}.3mf").write_bytes(b"project")
+    capsys.readouterr()
+    assert not any(export_all(tmp_path, [c], copies=6).values())
+    assert f"{old}.3mf" in next(line for line in capsys.readouterr().out.splitlines()
+                                if "removed" in line)
+    new = "tag_one_line_eyelet_6x_white-red-green"
+    plan = json.loads((tmp_path / "3mf" / PLAN).read_text(encoding="utf-8"))
+    assert set(plan) == {new}
+    assert {p.stem for p in (tmp_path / "3mf").glob("*.3mf")} == {new}
+    assert not any((tmp_path / "3mf" / "projects").iterdir())
+    with zipfile.ZipFile(tmp_path / "3mf" / f"{new}.3mf") as z:
+        model = z.read("3D/3dmodel.model").decode()
+    assert re.findall(r'<object [^>]*name="([^"]*)"', model) == [
+        f"tag_one_line_eyelet {k}" for k in range(1, 7)]
+
+
+def test_export_replaces_the_counter_plates_with_other_copies_but_not_the_gauge(tmp_path):
+    c = VARIANTS["moka_magnet"]
+    for name in ("moka_magnet_white-red-green-black", "moka_counter_white",
+                 "moka_counter_4x_white", "pocket_gauge_white"):
+        _plate(tmp_path, name)
+    export_all(tmp_path, [c], copies=6)
+    plan = json.loads((tmp_path / "3mf" / PLAN).read_text(encoding="utf-8"))
+    names = {"moka_magnet_6x_white-red-green-black", "moka_counter_6x_white",
+             "pocket_gauge_white"}
+    assert set(plan) == names
+    assert {p.stem for p in (tmp_path / "3mf").glob("*.3mf")} == names
+    assert {p.stem for p in (tmp_path / "3mf" / "projects").glob("*.3mf")} == {
+        "pocket_gauge_white"}  # left as it was: slice writes it again
+
+
+def test_export_leaves_the_plates_of_other_charms(tmp_path):
+    """Only the same charm with the same bands and another number of copies goes: not
+    another charm, other bands, or a name that no export writes."""
+    others = ["tag_two_lines_eyelet_4x_white-red-green", "tag_one_line_eyelet_4x_white-red",
+              "tag_one_line_eyelet_1x_white-red-green",
+              "tag_one_line_eyelet_06x_white-red-green",
+              "tag_one_line_magnet_4x_white-red-green"]
+    for name in others:
+        _plate(tmp_path, name)
+    export_all(tmp_path, [VARIANTS["tag_one_line_eyelet"]], copies=2)
+    assert {p.stem for p in (tmp_path / "3mf").glob("*.3mf")} == {
+        *others, "tag_one_line_eyelet_2x_white-red-green"}
+    assert {p.stem for p in (tmp_path / "3mf" / "projects").glob("*.3mf")} == set(others)
+
+
+def test_export_finds_earlier_plates_without_their_plan_entry(tmp_path):
+    """A plate whose plan.json was deleted (export asks for that when it is damaged) is
+    replaced too; so is a plan entry whose file is gone."""
+    _plate(tmp_path, "tag_one_line_eyelet_4x_white-red-green", plan_entry=False)
+    _plate(tmp_path, "tag_one_line_eyelet_white-red-green")
+    (tmp_path / "3mf" / "tag_one_line_eyelet_white-red-green.3mf").unlink()
+    export_all(tmp_path, [VARIANTS["tag_one_line_eyelet"]], copies=3)
+    plan = json.loads((tmp_path / "3mf" / PLAN).read_text(encoding="utf-8"))
+    assert set(plan) == {"tag_one_line_eyelet_3x_white-red-green"}
+    assert {p.stem for p in (tmp_path / "3mf").glob("*.3mf")} == set(plan)
+
+
+def test_export_removes_a_project_left_alone(tmp_path):
+    name = "tag_one_line_eyelet_4x_white-red-green"
+    _plate(tmp_path, name, plan_entry=False)
+    (tmp_path / "3mf" / f"{name}.3mf").unlink()
+    export_all(tmp_path, [VARIANTS["tag_one_line_eyelet"]], copies=3)
+    assert not any((tmp_path / "3mf" / "projects").iterdir())
+
+
+def test_export_whose_writing_fails_keeps_the_earlier_batch(tmp_path, monkeypatch):
+    """The earlier plates go only once the new ones are written: a full disk or Ctrl-C
+    while writing must not leave neither."""
+    from rh1charms import export
+
+    def full(*_):
+        raise OSError("no space left on device")
+
+    name = "tag_one_line_eyelet_4x_white-red-green"
+    _plate(tmp_path, name)
+    monkeypatch.setattr(export, "write_3mf", full)
+    with pytest.raises(OSError, match="no space"):
+        export_all(tmp_path, [VARIANTS["tag_one_line_eyelet"]], copies=6)
+    assert (tmp_path / "3mf" / f"{name}.3mf").read_bytes() == b"earlier"
+    assert (tmp_path / "3mf" / "projects" / f"{name}.3mf").is_file()
+    plan = json.loads((tmp_path / "3mf" / PLAN).read_text(encoding="utf-8"))
+    assert set(plan) == {name}
+
+
+def test_export_that_does_not_fit_removes_nothing(tmp_path):
+    name = "tag_one_line_eyelet_4x_white-red-green"
+    _plate(tmp_path, name)
+    with pytest.raises(ValueError, match="do not fit"):
+        export_all(tmp_path, [VARIANTS["tag_one_line_eyelet"]], copies=99)
+    assert (tmp_path / "3mf" / f"{name}.3mf").is_file()
+    assert (tmp_path / "3mf" / "projects" / f"{name}.3mf").is_file()
+    plan = json.loads((tmp_path / "3mf" / PLAN).read_text(encoding="utf-8"))
+    assert set(plan) == {name}
 
 
 def test_too_many_copies_is_an_error_with_the_largest_number():
@@ -126,9 +260,9 @@ def test_m600_metadata_lists_every_change():
     assert root.find("mode").get("value") == "SingleExtruder"
 
 
-@pytest.mark.parametrize("name", ["moka_magnet_white-red-green-black",
-                                  "tag_two_lines_clip_white-red-green",
-                                  "tag_one_line_counter_white", "pocket_gauge_white",
+@pytest.mark.parametrize("name", ["moka_magnet_6x_white-red-green-black",
+                                  "tag_two_lines_clip_6x_white-red-green",
+                                  "tag_one_line_counter_6x_white", "pocket_gauge_white",
                                   "clip_gauge_white"])
 def test_3mf_content(tmp_path, name):
     objects, changes, _ = PLATES[6][name]
